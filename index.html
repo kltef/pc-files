@@ -29,6 +29,7 @@
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
   #pair { padding: 20px 14px; display: none; }
+  #jobPanel { display: none; padding: 14px; border-bottom: 1px solid var(--line); background: var(--line); font-size: 14px; }
   #zipPanel { display: none; padding: 14px; border-bottom: 1px solid var(--line); background: var(--line); }
   #zipPanel label { align-items: flex-start; font-size: 14px; }
   #zipPanel p { margin: 8px 0 0; font-size: 14px; }
@@ -43,6 +44,11 @@
   <div id="crumbs"></div>
   <div class="row" id="folderRow" style="display:none"><button id="zipBtn">⬇ Download this folder</button></div>
 </header>
+
+<div id="jobPanel">
+  <span id="jobText"></span>
+  <div class="row"><button class="primary" id="jobGo">Continue</button><button id="jobNo">Discard</button></div>
+</div>
 
 <div id="zipPanel">
   <b id="zipName"></b>
@@ -300,12 +306,11 @@ async function connect() {
   try {
     relay = await P2P.firstRelay();
   } catch {
-    status("Couldn't reach the signaling relay. Check the phone's internet connection.", true);
-    offerReconnect();
+    lost("Couldn't reach the signaling relay. Check the phone's internet connection.");
     return;
   }
   P2P.listen(relay, myId, key, onSignal);
-  startCall().catch(e => { status("Couldn't start: " + e.message, true); offerReconnect(); });
+  startCall().catch(e => lost("Couldn't start: " + e.message));
 }
 
 async function startCall() {
@@ -319,19 +324,12 @@ async function startCall() {
     dc.send(JSON.stringify({ t: "auth", key: pairing.key }));
   };
   dc.onmessage = e => onData(e.data);
-  dc.onclose = () => {
-    if (dl) dl.stop("Disconnected during the download. Tap Reconnect, then start it again.", true);
-    else status("Disconnected.", true);
-    offerReconnect();
-  };
+  const myPc = pc;
+  dc.onclose = () => { if (pc === myPc) lost("Disconnected."); };
   pc.onconnectionstatechange = () => {
-    if (pc && pc.connectionState === "failed") {
-      if (dl) dl.stop("", true);
-      status(dc && dc.readyState === "open" || myAuthed
-        ? "Lost the connection to the PC. Tap Reconnect."
-        : "Couldn't make a direct connection to the PC. Your network may block peer-to-peer links.", true);
-      offerReconnect();
-    }
+    if (pc !== myPc || myPc.connectionState !== "failed") return;
+    lost(myAuthed ? "Lost the connection to the PC."
+                  : "Couldn't make a direct connection to the PC. Your network may block peer-to-peer links.");
   };
   await pc.setLocalDescription(await pc.createOffer());
   await P2P.gathered(pc);
@@ -348,13 +346,35 @@ async function startCall() {
   status("Waiting for your PC to answer…");
   clearTimeout(timer);
   timer = setTimeout(() => {
-    if (!dc || dc.readyState !== "open") { status("No answer from the PC. Check that it\u2019s on and the file host is running. If it is, pair this phone again (the PC may have a new key).", true); offerReconnect(); }
+    if (!dc || dc.readyState !== "open") lost("No answer from the PC. Check that it\u2019s on and the file host is running. If it is, pair this phone again (the PC may have a new key).");
   }, 30000);
 }
 
 function onSignal(m) {
   if (!pc || m.type !== "answer" || pc.remoteDescription) return;
   pc.setRemoteDescription(m.sdp).catch(e => status("Setup failed: " + e.message, true));
+}
+
+// The connection dropped (or never came up). A download in progress is paused, not lost: we keep
+// reconnecting for up to 15 minutes and it continues from the byte where it stopped.
+let retryTimer = null, retryDelay = 2000, retryUntil = 0;
+function lost(msg) {
+  const was = pc;
+  cleanup();
+  if (!was && !dl) return;
+  if (dl) {
+    if (!retryUntil) retryUntil = Date.now() + 15 * 60 * 1000;
+    if (Date.now() < retryUntil) {
+      status(`Connection lost. Reconnecting to continue the download (${P2P.fmtSize(dl.got)} saved so far)…`, true);
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30000);
+      return;
+    }
+    dl.stop("Couldn't reconnect, so the download stopped. Folder downloads can be continued from the last finished part.", true);
+  }
+  status(msg, true);
+  offerReconnect();
 }
 
 function cleanup() {
@@ -365,7 +385,7 @@ function cleanup() {
   myAuthed = false;
   pending.forEach(p => p.reject(new Error("disconnected")));
   pending.clear();
-  if (dl) dl.stop("Disconnected during the download.", true);
+  if (dl) dl.pause();
 }
 
 function offerReconnect() {
@@ -377,7 +397,7 @@ function offerReconnect() {
   b.onclick = connect;
   const f = document.createElement("button");
   f.textContent = "Forget this PC";
-  f.onclick = () => { if (confirm("Unpair this phone from the PC?")) { localStorage.removeItem(STORE); cleanup(); pairing = null; showPair(); } };
+  f.onclick = () => { if (confirm("Unpair this phone from the PC?")) { localStorage.removeItem(STORE); if (dl) dl.stop("", false); cleanup(); pairing = null; showPair(); } };
   const row = document.createElement("div");
   row.className = "row";
   row.append(b, f);
@@ -402,7 +422,10 @@ function onData(data) {
       clearTimeout(timer);
       $("title").textContent = m.name || pairing.name;
       status("Connected · " + m.route);
+      retryDelay = 2000; retryUntil = 0;
       list(cwd);
+      if (dl && dl.paused) { status("Reconnected · " + m.route + " · continuing the download"); dl.resume(); }
+      else showSavedJob();
     } else {
       status("The PC rejected this phone's key. Pair again with a fresh link.", true);
       localStorage.removeItem(STORE);
@@ -472,25 +495,40 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 const canStream = () => !!navigator.serviceWorker && !!navigator.serviceWorker.controller;
 
 class Download {
-  constructor(name, request) {
-    this.id = ++reqId; this.name = name; this.request = request;
+  constructor(name, request, label) {
+    this.id = ++reqId; this.name = name; this.request = request; this.label = label || "";
     this.size = 0; this.approx = 0; this.got = 0; this.written = 0; this.lastAck = 0;
     this.stream = canStream(); this.parts = []; this.queue = []; this.started = false; this.ended = null;
-    this.start = performance.now();
+    this.paused = false; this.onDone = null; this.done = false;
+    this.start = performance.now(); this.startGot = 0;
+  }
+  send() {
+    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got }));
   }
   begin() {
     $("bar").style.display = "block";
     this.progress();
-    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream }));
+    this.send();
+  }
+  pause() { this.paused = true; this.progress(); }
+  resume() {                 // after a reconnect: ask again, from the first byte we don't have
+    this.paused = false;
+    this.id = ++reqId;
+    this.start = performance.now(); this.startGot = this.got;
+    this.send();
   }
   control(m) {
     if (m.t === "meta") {
-      this.size = m.size; this.approx = m.approx || m.size; this.name = m.name; this.start = performance.now();
-      if (this.stream) this.openStream();
+      if ((m.offset || 0) !== this.got) { this.stop("The PC couldn't continue from the right place. Start the download again.", true); return; }
+      this.size = m.size; this.approx = m.approx || m.size;
+      if (!this.port && !this.parts.length && !this.got) this.name = this.name || m.name;
+      if (this.stream && !this.port) this.openStream();
       this.progress();
     } else if (m.t === "end") { this.ended = m.sent != null ? m.sent : this.size; this.maybeFinish(); }
     else if (m.t === "cancelled") this.stop("Download cancelled.");
-    else if (m.t === "error") this.stop("Download failed: " + m.msg, true);
+    else if (m.t === "error") this.stop(/folder changed/.test(m.msg)
+      ? "Files in that folder changed on the PC while downloading. Start the folder download again."
+      : "Download failed: " + m.msg, true);
   }
   openStream() {
     const ch = new MessageChannel();
@@ -510,17 +548,21 @@ class Download {
         this.maybeFinish();
       } else if (x.t === "ack") {
         this.written += x.n;
-        if (this.written - this.lastAck >= ACK_EVERY) { this.lastAck = this.written; dc.send(JSON.stringify({ t: "ack", id: this.id, got: this.written })); }
+        if (this.written - this.lastAck >= ACK_EVERY && dc && dc.readyState === "open") {
+          this.lastAck = this.written;
+          dc.send(JSON.stringify({ t: "ack", id: this.id, got: this.written }));
+        }
         this.progress();
         this.maybeFinish();
       } else if (x.t === "cancel") {
-        dc.send(JSON.stringify({ t: "cancel", id: this.id }));
+        if (dc && dc.readyState === "open") dc.send(JSON.stringify({ t: "cancel", id: this.id }));
         this.stop("Download cancelled.");
       }
     };
     navigator.serviceWorker.controller.postMessage({ t: "dl", id: this.id, name: this.name, size: this.size || 0, port: ch.port2 }, [ch.port2]);
   }
   chunk(buf) {
+    if (this.paused) return;
     this.got += buf.byteLength;
     if (!this.stream) this.parts.push(buf);
     else if (this.started) this.port.postMessage(buf, [buf]);
@@ -528,7 +570,7 @@ class Download {
     this.progress();
   }
   maybeFinish() {
-    if (this.ended == null) return;
+    if (this.ended == null || this.done) return;
     if (this.got !== this.ended) { if (this.got > this.ended) this.stop("Download size mismatch.", true); return; }
     if (this.stream) {
       if (!this.started || this.written !== this.got) return;     // still flushing to storage
@@ -544,22 +586,25 @@ class Download {
       document.body.append(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
-    this.stop(`Saved ${this.name} (${P2P.fmtSize(this.got)}) to Downloads.`);
+    this.done = true;
+    this.stop(`Saved ${this.name} (${P2P.fmtSize(this.got)}) to Downloads.`, false, true);
   }
-  stop(msg, bad) {
-    if (this.port && this.ended == null) this.port.postMessage("abort");
+  stop(msg, bad, ok) {
+    if (this.port && !ok) this.port.postMessage("abort");
     if (this.frame) setTimeout(() => this.frame.remove(), 60000);
     if (dl === this) dl = null;
     $("bar").style.display = "none";
-    status(msg, bad);
+    if (msg) status(msg, bad);
+    if (this.onDone) this.onDone(!!ok);
   }
   progress() {
     const secs = (performance.now() - this.start) / 1000;
-    const rate = secs > 0.5 ? this.got / secs : 0;
+    const rate = secs > 0.5 ? (this.got - this.startGot) / secs : 0;
     const total = this.size || this.approx;
     const left = rate && total > this.got ? (total - this.got) / rate : 0;
-    $("bart").textContent = `${this.name} · ${P2P.fmtSize(this.got)} of ${this.size ? "" : "about "}${P2P.fmtSize(total)}` +
-      (rate ? ` · ${P2P.fmtSize(rate)}/s` : "") + (left > 5 ? ` · ${fmtTime(left)} left` : "");
+    $("bart").textContent = (this.label ? this.label + " · " : "") +
+      `${this.name} · ${P2P.fmtSize(this.got)} of ${this.size ? "" : "about "}${P2P.fmtSize(total)}` +
+      (this.paused ? " · paused, reconnecting" : (rate ? ` · ${P2P.fmtSize(rate)}/s` : "") + (left > 5 ? ` · ${fmtTime(left)} left` : ""));
     $("barp").value = total ? Math.min(1, this.got / total) : 0;
   }
 }
@@ -604,13 +649,74 @@ async function downloadFolder() {
     panel.style.display = "none";
     const skip = !!info.frames_bytes && $("zipFrames").checked;
     if (!canStream() && sizeText() > BIG) return;
-    dl = new Download(info.name, { t: "getzip", path: cwd, noframes: skip });
-    dl.begin();
+    startFolderJob(cwd, skip);
   };
   $("zipNo").onclick = () => { panel.style.display = "none"; };
 }
 
-$("cancel").onclick = () => { if (dl) dc.send(JSON.stringify({ t: "cancel", id: dl.id })); };
+// ---------- folder downloads in parts, with progress saved on the phone
+// A folder is split into complete zips of about 500 MB (Blender.part03-of-08.zip). Each finished part is
+// remembered, so if the page is closed the download continues from the first unfinished part.
+const JOB = "pcfiles.job";
+const loadJob = () => { try { return JSON.parse(localStorage.getItem(JOB)); } catch { return null; } };
+const saveJob = j => j ? localStorage.setItem(JOB, JSON.stringify(j)) : localStorage.removeItem(JOB);
+
+async function startFolderJob(path, noframes, resume) {
+  let plan;
+  try { plan = await request({ t: "zipplan", path, noframes }); }
+  catch (e) { status("Couldn't plan the download: " + e.message, true); return; }
+  let job = resume;
+  if (job && job.plan !== plan.plan) {
+    if (!confirm("Files in this folder changed on the PC since the download started, so the parts already saved may not match. Start over?")) return;
+    job = null;
+  }
+  if (!job) job = { path, noframes, plan: plan.plan, name: plan.name || "files", n: plan.parts.length, done: [],
+                    bytes: plan.parts.map(x => x.bytes) };
+  saveJob(job);
+  $("jobPanel").style.display = "none";
+  runJob(job);
+}
+
+function partName(job, k) {
+  if (job.n <= 1) return job.name + ".zip";
+  const w = String(job.n).length < 2 ? 2 : String(job.n).length;
+  return `${job.name}.part${String(k + 1).padStart(w, "0")}-of-${String(job.n).padStart(w, "0")}.zip`;
+}
+
+function runJob(job) {
+  const k = [...Array(job.n).keys()].find(i => !job.done.includes(i));
+  if (k === undefined) {
+    saveJob(null);
+    status(job.n > 1 ? `All ${job.n} parts of ${job.name} saved to Downloads.` : `Saved ${job.name}.zip to Downloads.`);
+    return;
+  }
+  dl = new Download(partName(job, k), { t: "getzip", path: job.path, noframes: job.noframes, part: k, plan: job.plan },
+                    job.n > 1 ? `Part ${k + 1} of ${job.n}` : "");
+  dl.onDone = ok => {
+    if (!ok) { showSavedJob(); return; }
+    job.done.push(k);
+    saveJob(job);
+    setTimeout(() => runJob(job), 800);
+  };
+  dl.begin();
+}
+
+function showSavedJob() {
+  const job = loadJob();
+  if (!job || dl) { $("jobPanel").style.display = "none"; return; }
+  const left = job.bytes.filter((_, i) => !job.done.includes(i)).reduce((a, b) => a + b, 0);
+  $("jobText").textContent = `Unfinished download: ${job.name} (${job.path || "everything"}). ` +
+    `${job.done.length} of ${job.n} parts saved, about ${P2P.fmtSize(left)} to go.`;
+  $("jobPanel").style.display = "block";
+  $("jobGo").onclick = () => startFolderJob(job.path, job.noframes, job);
+  $("jobNo").onclick = () => { if (confirm("Forget this unfinished download? Parts already saved stay in Downloads.")) { saveJob(null); $("jobPanel").style.display = "none"; } };
+}
+
+$("cancel").onclick = () => {
+  if (!dl) return;
+  if (dc && dc.readyState === "open") dc.send(JSON.stringify({ t: "cancel", id: dl.id }));
+  else dl.stop("Download cancelled.");
+};
 
 // ---------- start
 $("zipBtn").onclick = downloadFolder;
