@@ -593,14 +593,18 @@ class Download {
   }
   send() {
     this.ahead = new Map();       // chunks that arrived early, by byte offset
-    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got, framed: true }));
+    this.myIds = this.myIds || new Set();
+    this.myIds.add(this.id);
+    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got, framed: 2 }));
   }
   // A chunk with its byte offset in front (8 bytes). Chunks come over several lanes, so they can arrive
   // out of order: keep early ones aside until the gap before them is filled.
   frame(data) {
     if (this.paused || this.done) return;
-    const off = new DataView(data, 0, 8).getFloat64(0);
-    const body = data.slice(8);
+    const dv = new DataView(data, 0, 12);
+    if (!this.myIds.has(dv.getUint32(0))) return;              // left over from another download: drop it
+    const off = dv.getFloat64(4);
+    const body = data.slice(12);
     if (off < this.got) return;                                 // already have it (from before a refetch)
     if (off > this.got) {
       this.ahead.set(off, body);
@@ -620,7 +624,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v11, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v12, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
@@ -632,7 +636,7 @@ class Download {
   }
   control(m) {
     if (m.t === "meta") {
-      if ((m.offset || 0) !== this.got) { this.stop("The PC couldn't continue from the right place. Start the download again.", true); return; }
+      if ((m.offset || 0) > this.got) { this.stop("The PC couldn't continue from the right place. Start the download again.", true); return; }
       this.size = m.size; this.approx = m.approx || m.size;
       if (!this.port && !this.parts.length && !this.got) this.name = this.name || m.name;
       if (this.stream && !this.port) this.openStream();
