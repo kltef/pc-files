@@ -6,64 +6,132 @@
 <meta name="theme-color" content="#1f6feb">
 <title>PC Files</title>
 <style>
-  :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --line: #e5e5ea; --accent: #1f6feb; --bad: #c62828; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #f2f2f2; --muted: #9a9a9f; --line: #2a2a2d; --accent: #5b9bff; --bad: #ff6b6b; } }
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --fg: #15171a; --muted: #6b7280; --line: #e6e8eb; --hover: #f0f2f5;
+    --accent: #2563eb; --accent-soft: #e8efff; --ok: #16a34a; --bad: #dc2626; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 4px 16px rgba(0,0,0,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e1013; --card: #171a1f; --fg: #eef0f3; --muted: #9aa3ad; --line: #262a31; --hover: #1e2228;
+            --accent: #6aa0ff; --accent-soft: #1b2638; --ok: #34d399; --bad: #f87171; --shadow: 0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.35); }
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 16px system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
-  header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); padding: 12px 14px 8px; z-index: 2; }
-  h1 { font-size: 18px; margin: 0 0 4px; }
-  #status { font-size: 13px; color: var(--muted); }
+  body { margin: 0; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg);
+         -webkit-tap-highlight-color: transparent; padding-bottom: 120px; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 0 12px; }
+
+  /* top bar */
+  header { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent);
+           backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+  .top { display: flex; align-items: center; gap: 12px; padding: 12px 0 8px; }
+  .logo { width: 38px; height: 38px; border-radius: 11px; flex: none; display: grid; place-items: center; font-size: 20px;
+          background: linear-gradient(135deg, var(--accent), #7c3aed); color: #fff; box-shadow: var(--shadow); }
+  .who { min-width: 0; flex: 1; }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+  #status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none;
+                    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
   #status.bad { color: var(--bad); }
-  #crumbs { margin-top: 8px; font-size: 14px; overflow-x: auto; white-space: nowrap; }
-  #crumbs a { color: var(--accent); text-decoration: none; }
-  ul { list-style: none; margin: 0; padding: 0; }
-  li { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  #status.bad::before { background: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 20%, transparent); }
+  #crumbs { display: flex; gap: 4px; align-items: center; overflow-x: auto; white-space: nowrap; padding: 4px 0 10px; font-size: 13.5px;
+            scrollbar-width: none; }
+  #crumbs::-webkit-scrollbar { display: none; }
+  #crumbs a { color: var(--accent); text-decoration: none; padding: 4px 10px; border-radius: 999px; background: var(--accent-soft); }
+  #crumbs a:last-child { background: var(--accent); color: #fff; }
+  #crumbs .row { margin: 0; }
+  #folderRow { padding-bottom: 12px; margin: 0; }
+
+  /* buttons */
+  button { font: inherit; font-weight: 550; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--line);
+           background: var(--card); color: var(--fg); cursor: pointer; transition: transform .08s, background .15s; }
+  button:active { transform: scale(.97); }
+  button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  #zipBtn { background: var(--accent); color: #fff; border-color: transparent; display: inline-flex; gap: 8px; align-items: center; }
+  .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+
+  /* file list */
+  main { padding-top: 12px; }
+  ul { list-style: none; margin: 0; padding: 4px; background: var(--card); border-radius: 16px; box-shadow: var(--shadow); }
+  li { display: flex; align-items: center; gap: 12px; padding: 10px 10px; border-radius: 12px; cursor: pointer; }
+  li:hover { background: var(--hover); }
   li:active { background: var(--line); }
-  .ic { width: 22px; text-align: center; flex: none; }
-  .nm { flex: 1; overflow-wrap: anywhere; }
-  .sz { color: var(--muted); font-size: 13px; flex: none; }
-  #bar { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); padding: 10px 14px; display: none; }
-  #bar .t { font-size: 14px; margin-bottom: 6px; overflow-wrap: anywhere; }
-  progress { width: 100%; height: 8px; }
-  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-  #pair { padding: 20px 14px; display: none; }
-  #jobPanel { display: none; padding: 14px; border-bottom: 1px solid var(--line); background: var(--line); font-size: 14px; }
-  #zipPanel { display: none; padding: 14px; border-bottom: 1px solid var(--line); background: var(--line); }
-  #zipPanel label { align-items: flex-start; font-size: 14px; }
-  #zipPanel p { margin: 8px 0 0; font-size: 14px; }
-  #pair input { width: 100%; font: inherit; padding: 10px; margin: 6px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
-  .empty { padding: 20px 14px; color: var(--muted); }
+  li + li { margin-top: 1px; }
+  .ic { width: 38px; height: 38px; border-radius: 10px; flex: none; display: grid; place-items: center; font-size: 19px; background: var(--hover); }
+  li.dir .ic { background: color-mix(in srgb, #f59e0b 18%, var(--card)); }
+  .nm { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+  .sz { color: var(--muted); font-size: 12.5px; flex: none; font-variant-numeric: tabular-nums; }
+  li.dir .sz::after { content: "›"; font-size: 20px; color: var(--muted); }
+  .empty { padding: 28px 14px; color: var(--muted); text-align: center; background: var(--card); border-radius: 16px; }
+
+  /* sheets: pairing, choose-what-to-download, unfinished download */
+  #pair, #zipPanel, #jobPanel { display: none; background: var(--card); border-radius: 16px; box-shadow: var(--shadow); padding: 16px; margin-top: 12px; }
+  #zipPanel { position: fixed; z-index: 10; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(560px, calc(100% - 24px));
+              margin: 0; box-shadow: 0 0 0 100vmax rgba(0,0,0,.45), var(--shadow); max-height: 85vh; overflow: auto; }
+  #zipName { font-size: 17px; display: block; }
+  #zipBoxes > div { color: var(--muted); font-size: 13px; }
+  #zipBoxes label { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; cursor: pointer; margin: 0; }
+  #zipBoxes label:last-child { border-bottom: 0; }
+  #zipBoxes label span { flex: 1; }
+  #zipSize { margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); font-weight: 600; font-size: 14px; }
+  #jobPanel { border-left: 4px solid var(--accent); font-size: 14px; }
+  #pair p { margin-top: 0; color: var(--muted); }
+  #pair input { width: 100%; font: inherit; padding: 11px 12px; margin: 6px 0; border: 1px solid var(--line); border-radius: 10px;
+                background: var(--bg); color: var(--fg); }
+
+  /* switch-style checkboxes */
+  input[type=checkbox] { appearance: none; -webkit-appearance: none; width: 42px; height: 24px; border-radius: 999px; flex: none;
+                         background: var(--line); position: relative; cursor: pointer; transition: background .15s; margin: 0; }
+  input[type=checkbox]::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+                                background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: left .15s; }
+  input[type=checkbox]:checked { background: var(--accent); }
+  input[type=checkbox]:checked::after { left: 21px; }
+
+  /* download card */
+  #bar { display: none; position: fixed; z-index: 8; left: 50%; bottom: 12px; transform: translateX(-50%); width: min(736px, calc(100% - 24px));
+         background: var(--card); border-radius: 16px; padding: 14px 16px; box-shadow: 0 8px 30px rgba(0,0,0,.18); border: 1px solid var(--line); }
+  #bar .t { font-size: 13.5px; margin-bottom: 10px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  #bar .row { margin-top: 10px; justify-content: flex-end; }
+  progress { -webkit-appearance: none; appearance: none; width: 100%; height: 8px; border: 0; border-radius: 999px; overflow: hidden; background: var(--line); }
+  progress::-webkit-progress-bar { background: var(--line); border-radius: 999px; }
+  progress::-webkit-progress-value { background: linear-gradient(90deg, var(--accent), #7c3aed); border-radius: 999px; transition: width .3s; }
+  progress::-moz-progress-bar { background: linear-gradient(90deg, var(--accent), #7c3aed); border-radius: 999px; }
 </style>
 </head>
 <body>
 <header>
-  <h1 id="title">PC Files</h1>
-  <div id="status">Starting…</div>
-  <div id="crumbs"></div>
-  <div class="row" id="folderRow" style="display:none"><button id="zipBtn">⬇ Download this folder</button></div>
+  <div class="wrap">
+    <div class="top">
+      <div class="logo">🗂️</div>
+      <div class="who">
+        <h1 id="title">PC Files</h1>
+        <div id="status">Starting…</div>
+      </div>
+    </div>
+    <div id="crumbs"></div>
+    <div class="row" id="folderRow" style="display:none"><button id="zipBtn">⬇ Download this folder</button></div>
+  </div>
 </header>
 
-<div id="jobPanel">
-  <span id="jobText"></span>
-  <div class="row"><button class="primary" id="jobGo">Continue</button><button id="jobNo">Discard</button></div>
-</div>
+<main class="wrap">
+  <div id="jobPanel">
+    <span id="jobText"></span>
+    <div class="row"><button class="primary" id="jobGo">Continue</button><button id="jobNo">Discard</button></div>
+  </div>
 
-<div id="zipPanel">
-  <b id="zipName"></b>
-  <div id="zipBoxes"></div>
-  <p id="zipSize"></p>
-  <div class="row"><button class="primary" id="zipGo">Download .zip</button><button id="zipNo">Cancel</button></div>
-</div>
+  <div id="zipPanel">
+    <b id="zipName"></b>
+    <div id="zipBoxes"></div>
+    <p id="zipSize"></p>
+    <div class="row"><button class="primary" id="zipGo">⬇ Download</button><button id="zipNo">Cancel</button></div>
+  </div>
 
-<div id="pair">
-  <p>Open the pairing link from the PC (scan its QR code), or paste it here:</p>
-  <input id="pairlink" placeholder="Pairing link" autocomplete="off">
-  <div class="row"><button class="primary" id="pairbtn">Pair</button></div>
-</div>
+  <div id="pair">
+    <p>Open the pairing link from the PC (scan its QR code), or paste it here:</p>
+    <input id="pairlink" placeholder="Pairing link" autocomplete="off">
+    <div class="row"><button class="primary" id="pairbtn">Pair</button></div>
+  </div>
 
-<ul id="list"></ul>
+  <ul id="list"></ul>
+</main>
 
 <div id="bar">
   <div class="t" id="bart"></div>
@@ -539,6 +607,18 @@ async function list(path) {
   } catch (e) { status("Couldn't open folder: " + e.message, true); }
 }
 
+const ICONS = [
+  [/\.(mp4|webm|mov|mkv|avi|m4v)$/i, "🎬"], [/\.(wav|mp3|m4a|ogg|flac|aac|opus)$/i, "🎵"],
+  [/\.(png|jpe?g|gif|webp|exr|hdr|tiff?|svg)$/i, "🖼️"], [/\.blend\d*$/i, "🧊"], [/\.(zip|7z|rar|gz|tar)$/i, "📦"],
+  [/\.py$/i, "🐍"], [/\.(js|mjs|html|css)$/i, "🧩"], [/\.(json|txt|md|log|csv|srt|vtt)$/i, "📝"], [/\.pdf$/i, "📕"],
+  [/\.(exe|dll|msi|bat|ps1)$/i, "⚙️"],
+];
+function iconFor(it) {
+  if (it.dir) return "📁";
+  const hit = ICONS.find(([re]) => re.test(it.name));
+  return hit ? hit[1] : "📄";
+}
+
 function render(r) {
   $("folderRow").style.display = "flex";
   $("zipBtn").textContent = "⬇ Download " + (r.path ? "this folder" : "everything");
@@ -550,7 +630,7 @@ function render(r) {
   top.onclick = e => { e.preventDefault(); list(""); };
   crumbs.append(top);
   parts.forEach((p, i) => {
-    crumbs.append(" / ");
+    crumbs.append("›");
     const a = document.createElement("a");
     a.href = "#"; a.textContent = p;
     const to = parts.slice(0, i + 1).join("/");
@@ -559,11 +639,12 @@ function render(r) {
   });
   const ul = $("list");
   ul.innerHTML = "";
-  if (!r.entries.length) { ul.innerHTML = '<div class="empty">Empty folder</div>'; return; }
+  if (!r.entries.length) { ul.innerHTML = '<div class="empty">This folder is empty</div>'; return; }
   for (const it of r.entries) {
     const li = document.createElement("li");
     const full = (r.path ? r.path + "/" : "") + it.name;
-    li.innerHTML = `<span class="ic">${it.dir ? "📁" : "📄"}</span><span class="nm"></span><span class="sz"></span>`;
+    li.className = it.dir ? "dir" : "";
+    li.innerHTML = `<span class="ic">${iconFor(it)}</span><span class="nm"></span><span class="sz"></span>`;
     li.querySelector(".nm").textContent = it.name;
     li.querySelector(".sz").textContent = it.dir ? "" : P2P.fmtSize(it.size);
     li.onclick = () => it.dir ? list(full) : download(full, it.size);
@@ -624,7 +705,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v12, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v13, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
