@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f6feb">
+<title>PC Files</title>
+<style>
+  :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --line: #e5e5ea; --accent: #1f6feb; --bad: #c62828; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #f2f2f2; --muted: #9a9a9f; --line: #2a2a2d; --accent: #5b9bff; --bad: #ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); padding: 12px 14px 8px; z-index: 2; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  #status { font-size: 13px; color: var(--muted); }
+  #status.bad { color: var(--bad); }
+  #crumbs { margin-top: 8px; font-size: 14px; overflow-x: auto; white-space: nowrap; }
+  #crumbs a { color: var(--accent); text-decoration: none; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  li:active { background: var(--line); }
+  .ic { width: 22px; text-align: center; flex: none; }
+  .nm { flex: 1; overflow-wrap: anywhere; }
+  .sz { color: var(--muted); font-size: 13px; flex: none; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); padding: 10px 14px; display: none; }
+  #bar .t { font-size: 14px; margin-bottom: 6px; overflow-wrap: anywhere; }
+  progress { width: 100%; height: 8px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  #pair { padding: 20px 14px; display: none; }
+  #pair input { width: 100%; font: inherit; padding: 10px; margin: 6px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+  .empty { padding: 20px 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">PC Files</h1>
+  <div id="status">Starting…</div>
+  <div id="crumbs"></div>
+</header>
+
+<div id="pair">
+  <p>Open the pairing link from the PC (scan its QR code), or paste it here:</p>
+  <input id="pairlink" placeholder="Pairing link" autocomplete="off">
+  <div class="row"><button class="primary" id="pairbtn">Pair</button></div>
+</div>
+
+<ul id="list"></ul>
+
+<div id="bar">
+  <div class="t" id="bart"></div>
+  <progress id="barp" max="1" value="0"></progress>
+  <div class="row"><button id="cancel">Cancel</button></div>
+</div>
+
+<script>
+// Shared WebRTC + signaling code for the P2P file pages (host.html on the PC, phone.html on the phone).
+//
+// Signaling (getting the two devices introduced) goes through a free public MQTT broker over secure
+// WebSockets (EMQX, with HiveMQ as a backup), no account needed. Each connection sends exactly two small
+// messages: the phone's offer and the PC's answer. Both are encrypted and authenticated with AES-GCM using a
+// key derived from the pairing key, so the broker can't read them or slip in a fake one, and old messages
+// are refused. Files never touch the broker: they go over an encrypted (DTLS) WebRTC data channel straight
+// between the devices.
+
+const P2P = (() => {
+  const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  const TOPIC = id => "p2pfiles/v1/" + id;
+  const ICE = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+  ];
+  const CHUNK = 64 * 1024;            // bytes per data-channel message
+  const HIGH_WATER = 4 * 1024 * 1024; // pause sending above this much buffered
+  const MAX_AGE = 120 * 1000;         // signaling messages older than this are ignored
+  const enc = new TextEncoder(), dec = new TextDecoder();
+
+  function randomId(prefix, n = 16) {
+    const b = new Uint8Array(n);
+    crypto.getRandomValues(b);
+    return prefix + Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function cryptoKey(pairingKey) {
+    const raw = await crypto.subtle.digest("SHA-256", enc.encode("p2pfiles-signal:" + pairingKey));
+    return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  }
+
+  const b64 = u8 => btoa(String.fromCharCode(...u8));
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+  async function seal(key, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(JSON.stringify({ ...obj, ts: Date.now() }))));
+    const all = new Uint8Array(12 + ct.length);
+    all.set(iv); all.set(ct, 12);
+    return b64(all);
+  }
+
+  async function open(key, text) {
+    try {
+      const all = unb64(text.trim());
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: all.slice(0, 12) }, key, all.slice(12));
+      const obj = JSON.parse(dec.decode(pt));
+      if (Math.abs(Date.now() - obj.ts) > MAX_AGE) return null;   // stale or replayed
+      return obj;
+    } catch { return null; }                                       // not ours, or tampered
+  }
+
+  // ---- a minimal MQTT 3.1.1 client (QoS 0 only) over WebSocket
+  const vint = n => { const o = []; do { let x = n % 128; n = Math.floor(n / 128); if (n > 0) x |= 128; o.push(x); } while (n > 0); return o; };
+  const mstr = t => { const u = enc.encode(t); return [u.length >> 8, u.length & 255, ...u]; };
+  const packet = (h, body) => new Uint8Array([h, ...vint(body.length), ...body]);
+
+  class Relay {
+    constructor(url, onState) {
+      this.url = url; this.onState = onState || (() => {});
+      this.subs = new Map(); this.delay = 1000; this.closed = false; this.up = false; this.mid = 1;
+      this.buf = new Uint8Array(0);
+      this.connect();
+    }
+    connect() {
+      const ws = this.ws = new WebSocket(this.url, ["mqtt"]);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => ws.send(packet(0x10, [...mstr("MQTT"), 4, 2, 0, 60, ...mstr(randomId("p2pf", 10))]));
+      ws.onmessage = e => this.feed(new Uint8Array(e.data));
+      ws.onerror = () => {};
+      ws.onclose = () => {
+        clearInterval(this.ping);
+        this.up = false;
+        if (this.closed) return;
+        this.onState("reconnecting");
+        setTimeout(() => this.connect(), this.delay);
+        this.delay = Math.min(this.delay * 2, 30000);
+      };
+    }
+    feed(bytes) {            // packets can be split or merged across WebSocket frames
+      const all = new Uint8Array(this.buf.length + bytes.length);
+      all.set(this.buf); all.set(bytes, this.buf.length);
+      let i = 0;
+      while (i + 2 <= all.length) {
+        let j = i + 1, mul = 1, len = 0, c;
+        do { if (j >= all.length) { this.buf = all.slice(i); return; } c = all[j++]; len += (c & 127) * mul; mul *= 128; } while (c & 128);
+        if (j + len > all.length) break;
+        this.packet(all[i] >> 4, all.subarray(j, j + len));
+        i = j + len;
+      }
+      this.buf = all.slice(i);
+    }
+    packet(type, body) {
+      if (type === 2) {                                   // CONNACK
+        if (body[1] !== 0) { this.ws.close(); return; }
+        this.up = true; this.delay = 1000;
+        for (const t of this.subs.keys()) this.sendSub(t);
+        clearInterval(this.ping);
+        this.ping = setInterval(() => this.raw(packet(0xC0, [])), 30000);
+        this.onState("online");
+      } else if (type === 3) {                            // PUBLISH (QoS 0)
+        const tl = (body[0] << 8) | body[1];
+        const topic = dec.decode(body.subarray(2, 2 + tl));
+        const cb = this.subs.get(topic);
+        if (cb) cb(dec.decode(body.subarray(2 + tl)));
+      }
+    }
+    raw(p) { if (this.ws && this.ws.readyState === 1) this.ws.send(p); }
+    sendSub(topic) { const id = this.mid++ & 0xffff || 1; this.raw(packet(0x82, [id >> 8, id & 255, ...mstr(topic), 0])); }
+    subscribe(topic, cb) { this.subs.set(topic, cb); if (this.up) this.sendSub(topic); }
+    publish(topic, text) {
+      if (!this.up) throw new Error("not connected to the relay");
+      this.raw(packet(0x30, [...mstr(topic), ...enc.encode(text)]));
+    }
+    close() { this.closed = true; clearInterval(this.ping); if (this.ws) { this.raw(packet(0xE0, [])); this.ws.close(); } }
+  }
+
+  // Listen for encrypted messages addressed to `id` on a relay; cb gets the decrypted object.
+  function listen(relay, id, key, cb) {
+    relay.subscribe(TOPIC(id), async text => { const obj = await open(key, text); if (obj) cb(obj, relay); });
+  }
+  async function send(relay, id, key, obj) { relay.publish(TOPIC(id), await seal(key, obj)); }
+
+  // The first broker that connects (for the phone). Rejects if none does within `ms`.
+  function firstRelay(ms = 8000) {
+    return new Promise((resolve, reject) => {
+      const relays = BROKERS.map(u => new Relay(u, st => {
+        if (st === "online" && !done) { done = true; relays.forEach(r => r !== this_(u) && r.close()); resolve(this_(u)); }
+      }));
+      let done = false;
+      const this_ = u => relays[BROKERS.indexOf(u)];
+      setTimeout(() => { if (!done) { done = true; relays.forEach(r => r.close()); reject(new Error("no relay reachable")); } }, ms);
+    });
+  }
+
+  // Resolve once ICE gathering is done (or after a few seconds), so one message carries every candidate.
+  function gathered(pc, ms = 4000) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise(res => {
+      const t = setTimeout(res, ms);
+      pc.addEventListener("icegatheringstatechange", () => {
+        if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); }
+      });
+    });
+  }
+
+  // Wait until the data channel has room, so big files don't overflow the send buffer.
+  function drained(dc) {
+    if (dc.bufferedAmount < HIGH_WATER) return Promise.resolve();
+    return new Promise(res => {
+      dc.bufferedAmountLowThreshold = HIGH_WATER / 2;
+      const f = () => { dc.removeEventListener("bufferedamountlow", f); res(); };
+      dc.addEventListener("bufferedamountlow", f);
+    });
+  }
+
+  // "direct (same network)", "direct (internet)" or "relayed", from the selected candidate pair.
+  async function routeKind(pc) {
+    try {
+      const stats = await pc.getStats();
+      let pair;
+      stats.forEach(s => { if (s.type === "transport" && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
+      if (!pair) stats.forEach(s => { if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s; });
+      if (!pair) return "connected";
+      const l = stats.get(pair.localCandidateId), r = stats.get(pair.remoteCandidateId);
+      const t = [l && l.candidateType, r && r.candidateType];
+      if (t.includes("relay")) return "relayed";
+      if (t.every(x => x === "host")) return "direct (same network)";
+      return "direct (internet)";
+    } catch { return "connected"; }
+  }
+
+  function fmtSize(n) {
+    if (n == null) return "";
+    const u = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + " " + u[i];
+  }
+
+  return { ICE, CHUNK, BROKERS, Relay, listen, send, firstRelay, cryptoKey, gathered, drained, randomId, routeKind, fmtSize, _seal: seal, _open: open };
+})();
+
+</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const STORE = "pcfiles.pairing";
+let pairing = null, relay = null, key = null, pc = null, dc = null, myId = null;
+let reqId = 0, pending = new Map(), dl = null, cwd = "", timer = null;
+
+function status(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+
+// ---------- pairing: link looks like  phone.html#h=<host id>&k=<key>&n=<name>
+function readPairing() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get("h") && h.get("k")) {
+    const p = { host: h.get("h"), key: h.get("k"), name: h.get("n") || "PC" };
+    localStorage.setItem(STORE, JSON.stringify(p));
+    history.replaceState(null, "", location.pathname + location.search);  // keep the key out of history
+    return p;
+  }
+  try { return JSON.parse(localStorage.getItem(STORE)); } catch { return null; }
+}
+
+function showPair() {
+  $("pair").style.display = "block";
+  $("list").innerHTML = "";
+  status("Not paired with a PC yet.");
+}
+
+$("pairbtn").onclick = () => {
+  const v = $("pairlink").value.trim();
+  const i = v.indexOf("#");
+  if (i < 0) { status("That doesn't look like a pairing link.", true); return; }
+  location.hash = v.slice(i + 1);
+  location.reload();
+};
+
+// ---------- connection: post an encrypted offer to the PC's relay topic, wait for the answer on ours
+async function connect() {
+  cleanup();
+  status("Finding your PC…");
+  try {
+    key = await P2P.cryptoKey(pairing.key);
+  } catch {
+    status("This page must be opened over https to connect.", true);
+    return;
+  }
+  myId = P2P.randomId("ph-");
+  try {
+    relay = await P2P.firstRelay();
+  } catch {
+    status("Couldn't reach the signaling relay. Check the phone's internet connection.", true);
+    offerReconnect();
+    return;
+  }
+  P2P.listen(relay, myId, key, onSignal);
+  startCall().catch(e => { status("Couldn't start: " + e.message, true); offerReconnect(); });
+}
+
+async function startCall() {
+  if (pc) return;
+  pc = new RTCPeerConnection({ iceServers: P2P.ICE });
+  dc = pc.createDataChannel("files", { ordered: true });
+  dc.binaryType = "arraybuffer";
+  dc.onopen = () => {
+    if (relay) { relay.close(); relay = null; }       // the relay isn't needed once we're connected
+    status("Connected, checking key…");
+    dc.send(JSON.stringify({ t: "auth", key: pairing.key }));
+  };
+  dc.onmessage = e => onData(e.data);
+  dc.onclose = () => { status("Disconnected.", true); offerReconnect(); };
+  pc.onconnectionstatechange = () => {
+    if (pc && pc.connectionState === "failed") {
+      status("Couldn't make a direct connection to the PC. Your network may block peer-to-peer links.", true);
+      offerReconnect();
+    }
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await P2P.gathered(pc);
+  await P2P.send(relay, pairing.host, key, { type: "offer", from: myId, sdp: pc.localDescription.toJSON() });
+  status("Waiting for your PC to answer…");
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (!dc || dc.readyState !== "open") { status("No answer from the PC. Check that it\u2019s on and the file host is running. If it is, pair this phone again (the PC may have a new key).", true); offerReconnect(); }
+  }, 30000);
+}
+
+function onSignal(m) {
+  if (!pc || m.type !== "answer" || pc.remoteDescription) return;
+  pc.setRemoteDescription(m.sdp).catch(e => status("Setup failed: " + e.message, true));
+}
+
+function cleanup() {
+  clearTimeout(timer);
+  if (relay) relay.close();
+  if (pc) pc.close();
+  relay = pc = dc = null;
+  pending.forEach(p => p.reject(new Error("disconnected")));
+  pending.clear();
+  if (dl) { dl = null; $("bar").style.display = "none"; }
+}
+
+function offerReconnect() {
+  $("crumbs").innerHTML = "";
+  const b = document.createElement("button");
+  b.textContent = "Reconnect";
+  b.className = "primary";
+  b.onclick = connect;
+  const f = document.createElement("button");
+  f.textContent = "Forget this PC";
+  f.onclick = () => { if (confirm("Unpair this phone from the PC?")) { localStorage.removeItem(STORE); cleanup(); pairing = null; showPair(); } };
+  const row = document.createElement("div");
+  row.className = "row";
+  row.append(b, f);
+  $("crumbs").append(row);
+}
+
+// ---------- requests over the data channel
+function request(obj) {
+  const id = ++reqId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    dc.send(JSON.stringify({ ...obj, id }));
+  });
+}
+
+function onData(data) {
+  if (typeof data !== "string") {            // a file chunk
+    if (!dl) return;
+    dl.parts.push(data);
+    dl.got += data.byteLength;
+    progress();
+    return;
+  }
+  const m = JSON.parse(data);
+  if (m.t === "auth") {
+    if (m.ok) {
+      clearTimeout(timer);
+      $("title").textContent = m.name || pairing.name;
+      status("Connected · " + m.route);
+      list(cwd);
+    } else {
+      status("The PC rejected this phone's key. Pair again with a fresh link.", true);
+      localStorage.removeItem(STORE);
+    }
+    return;
+  }
+  if (m.t === "meta" && dl && dl.id === m.id) { dl.size = m.size; dl.name = m.name; dl.start = performance.now(); progress(); return; }
+  if (m.t === "end" && dl && dl.id === m.id) { finishDownload(); return; }
+  if (m.t === "cancelled" && dl && dl.id === m.id) { dl = null; $("bar").style.display = "none"; return; }
+  const p = pending.get(m.id);
+  if (m.t === "error") {
+    if (dl && dl.id === m.id) { dl = null; $("bar").style.display = "none"; }
+    if (p) { pending.delete(m.id); p.reject(new Error(m.msg)); } else status("Error: " + m.msg, true);
+    return;
+  }
+  if (p) { pending.delete(m.id); p.resolve(m); }
+}
+
+// ---------- browsing
+async function list(path) {
+  try {
+    const r = await request({ t: "list", path });
+    cwd = r.path;
+    render(r);
+  } catch (e) { status("Couldn't open folder: " + e.message, true); }
+}
+
+function render(r) {
+  const crumbs = $("crumbs");
+  crumbs.innerHTML = "";
+  const parts = r.path ? r.path.split("/") : [];
+  const top = document.createElement("a");
+  top.href = "#"; top.textContent = "Home";
+  top.onclick = e => { e.preventDefault(); list(""); };
+  crumbs.append(top);
+  parts.forEach((p, i) => {
+    crumbs.append(" / ");
+    const a = document.createElement("a");
+    a.href = "#"; a.textContent = p;
+    const to = parts.slice(0, i + 1).join("/");
+    a.onclick = e => { e.preventDefault(); list(to); };
+    crumbs.append(a);
+  });
+  const ul = $("list");
+  ul.innerHTML = "";
+  if (!r.entries.length) { ul.innerHTML = '<div class="empty">Empty folder</div>'; return; }
+  for (const it of r.entries) {
+    const li = document.createElement("li");
+    const full = (r.path ? r.path + "/" : "") + it.name;
+    li.innerHTML = `<span class="ic">${it.dir ? "📁" : "📄"}</span><span class="nm"></span><span class="sz"></span>`;
+    li.querySelector(".nm").textContent = it.name;
+    li.querySelector(".sz").textContent = it.dir ? "" : P2P.fmtSize(it.size);
+    li.onclick = () => it.dir ? list(full) : download(full, it.size);
+    ul.append(li);
+  }
+  window.scrollTo(0, 0);
+}
+
+// ---------- downloading
+const BIG = 700 * 1024 * 1024;
+function download(path, size) {
+  if (dl) { status("Wait for the current download to finish.", true); return; }
+  if (size > BIG && !confirm(`This file is ${P2P.fmtSize(size)}. Phones can run out of memory on very large files. Download anyway?`)) return;
+  const id = ++reqId;
+  dl = { id, path, name: path.split("/").pop(), size, got: 0, parts: [], start: performance.now() };
+  $("bar").style.display = "block";
+  progress();
+  dc.send(JSON.stringify({ t: "get", id, path }));
+}
+
+function progress() {
+  if (!dl) return;
+  const secs = (performance.now() - dl.start) / 1000;
+  const rate = secs > 0.5 ? dl.got / secs : 0;
+  $("bart").textContent = `${dl.name} · ${P2P.fmtSize(dl.got)} of ${P2P.fmtSize(dl.size)}` + (rate ? ` · ${P2P.fmtSize(rate)}/s` : "");
+  $("barp").value = dl.size ? dl.got / dl.size : 0;
+}
+
+function finishDownload() {
+  const d = dl;
+  dl = null;
+  $("bar").style.display = "none";
+  if (d.got !== d.size) { status(`Download incomplete (${P2P.fmtSize(d.got)} of ${P2P.fmtSize(d.size)}).`, true); return; }
+  const blob = new Blob(d.parts);
+  window.lastDownload = blob;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = d.name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  status(`Saved ${d.name} (${P2P.fmtSize(d.size)}).`);
+}
+
+$("cancel").onclick = () => { if (dl) dc.send(JSON.stringify({ t: "cancel", id: dl.id })); };
+
+// ---------- start
+pairing = readPairing();
+if (pairing) { $("title").textContent = pairing.name; connect(); } else showPair();
+</script>
+</body>
+</html>
