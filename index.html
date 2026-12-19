@@ -264,7 +264,14 @@ const STORE = "pcfiles.pairing";
 let myAuthed = false, pairing = null, relay = null, key = null, pc = null, dc = null, myId = null;
 let reqId = 0, pending = new Map(), dl = null, cwd = "", timer = null;
 
-function status(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+function status(text, bad) {
+  $("status").textContent = text; $("status").className = bad ? "bad" : "";
+  if (bad && text) diag("status: " + text);
+}
+// Short notes to the PC's log (no file contents), so problems on the phone can be seen there.
+function diag(msg) {
+  try { if (dc && dc.readyState === "open" && myAuthed) dc.send(JSON.stringify({ t: "diag", msg: String(msg).slice(0, 300) })); } catch {}
+}
 
 // ---------- pairing: link looks like  phone.html#h=<host id>&k=<key>&n=<name>
 function readPairing() {
@@ -506,6 +513,7 @@ class Download {
     dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got }));
   }
   begin() {
+    diag(`download start: ${this.name} (streaming: ${this.stream}, ${navigator.userAgent.slice(0, 120)})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
@@ -530,7 +538,27 @@ class Download {
       ? "Files in that folder changed on the PC while downloading. Start the folder download again."
       : "Download failed: " + m.msg, true);
   }
+  // The browser didn't start the streamed download (some in-app browsers don't): collect in memory instead.
+  fallBack(why) {
+    if (!this.stream || this.started) return;
+    diag("stream fallback: " + why);
+    this.stream = false;
+    this.parts = this.queue; this.queue = [];
+    if (this.port) { try { this.port.postMessage("abort"); } catch {} }
+    if (this.frame) this.frame.remove();
+    this.ackNow();
+    this.maybeFinish();
+  }
+  ackNow() {
+    const n = this.stream ? this.written : this.got;
+    if (n - this.lastAck >= ACK_EVERY && dc && dc.readyState === "open") {
+      this.lastAck = n;
+      dc.send(JSON.stringify({ t: "ack", id: this.id, got: n }));
+    }
+  }
   openStream() {
+    diag("stream: opening " + this.name);
+    setTimeout(() => this.fallBack("not started after 6 s"), 6000);
     const ch = new MessageChannel();
     this.port = ch.port1;
     this.port.onmessage = e => {
@@ -542,16 +570,15 @@ class Download {
         document.body.append(f);
         this.frame = f;
       } else if (x.t === "started") {
+        if (!this.stream) return;              // too late, already collecting in memory
+        diag("stream: started");
         this.started = true;
         for (const b of this.queue) this.port.postMessage(b, [b]);
         this.queue = [];
         this.maybeFinish();
       } else if (x.t === "ack") {
         this.written += x.n;
-        if (this.written - this.lastAck >= ACK_EVERY && dc && dc.readyState === "open") {
-          this.lastAck = this.written;
-          dc.send(JSON.stringify({ t: "ack", id: this.id, got: this.written }));
-        }
+        this.ackNow();
         this.progress();
         this.maybeFinish();
       } else if (x.t === "cancel") {
@@ -559,12 +586,13 @@ class Download {
         this.stop("Download cancelled.");
       }
     };
+    if (!navigator.serviceWorker.controller) { this.fallBack("no service worker"); return; }
     navigator.serviceWorker.controller.postMessage({ t: "dl", id: this.id, name: this.name, size: this.size || 0, port: ch.port2 }, [ch.port2]);
   }
   chunk(buf) {
     if (this.paused) return;
     this.got += buf.byteLength;
-    if (!this.stream) this.parts.push(buf);
+    if (!this.stream) { this.parts.push(buf); this.ackNow(); }
     else if (this.started) this.port.postMessage(buf, [buf]);
     else this.queue.push(buf);
     this.progress();
@@ -587,6 +615,7 @@ class Download {
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
     this.done = true;
+    diag(`download done: ${this.name} ${this.got} bytes (streamed: ${this.stream})`);
     this.stop(`Saved ${this.name} (${P2P.fmtSize(this.got)}) to Downloads.`, false, true);
   }
   stop(msg, bad, ok) {
@@ -655,7 +684,7 @@ async function downloadFolder() {
 }
 
 // ---------- folder downloads in parts, with progress saved on the phone
-// A folder is split into complete zips of about 500 MB (Blender.part03-of-08.zip). Each finished part is
+// A folder is split into complete zips of about 250 MB (Blender.part03-of-08.zip). Each finished part is
 // remembered, so if the page is closed the download continues from the first unfinished part.
 const JOB = "pcfiles.job";
 const loadJob = () => { try { return JSON.parse(localStorage.getItem(JOB)); } catch { return null; } };
