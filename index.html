@@ -633,7 +633,7 @@ class Download {
     this.stream = false;
     this.parts = this.queue; this.queue = [];
     if (this.port) { try { this.port.postMessage("abort"); } catch {} }
-    if (this.frame) this.frame.remove();
+    if (this.iframe) this.iframe.remove();
     this.ackNow();
     this.maybeFinish();
   }
@@ -656,7 +656,7 @@ class Download {
         f.hidden = true;
         f.src = "dl/" + this.id + "/" + encodeURIComponent(this.name);
         document.body.append(f);
-        this.frame = f;
+        this.iframe = f;
       } else if (x.t === "started") {
         if (!this.stream) return;              // too late, already collecting in memory
         diag("stream: started");
@@ -709,7 +709,7 @@ class Download {
   }
   stop(msg, bad, ok) {
     if (this.port && !ok) this.port.postMessage("abort");
-    if (this.frame) setTimeout(() => this.frame.remove(), 60000);
+    if (this.iframe) setTimeout(() => this.iframe.remove(), 60000);
     if (dl === this) dl = null;
     $("bar").style.display = "none";
     if (msg) status(msg, bad);
