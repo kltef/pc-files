@@ -388,6 +388,7 @@ function cleanup() {
   clearTimeout(timer);
   if (relay) relay.close();
   if (pc) pc.close();
+  closeLanes();
   relay = pc = dc = null;
   myAuthed = false;
   pending.forEach(p => p.reject(new Error("disconnected")));
@@ -411,6 +412,69 @@ function offerReconnect() {
   $("crumbs").append(row);
 }
 
+// ---------- extra connections ("lanes") to the same PC
+// One connection over a long, lossy path (satellite + mobile) slows down a lot on every lost packet.
+// Several connections side by side each slow down on their own, so together they move more data.
+const LANES = 3;              // extra connections, on top of the main one
+let lanes = [];
+
+class Lane {
+  constructor(n) {
+    this.n = n; this.id = myId + "-L" + n; this.ok = false; this.closed = false;
+    this.open().catch(e => { diag(`lane ${n}: ${e.message}`); this.close(); });
+  }
+  async open() {
+    this.relay = await P2P.firstRelay();
+    P2P.listen(this.relay, this.id, key, m => {
+      if (this.pc && m.type === "answer" && !this.pc.remoteDescription) this.pc.setRemoteDescription(m.sdp).catch(() => {});
+    });
+    const pc = this.pc = new RTCPeerConnection({ iceServers: P2P.ICE });
+    const dc = this.dc = pc.createDataChannel("files", { ordered: true });
+    dc.binaryType = "arraybuffer";
+    dc.onopen = () => {
+      if (this.relay) { this.relay.close(); this.relay = null; }
+      dc.send(JSON.stringify({ t: "auth", key: pairing.key }));
+    };
+    dc.onmessage = e => {
+      if (typeof e.data !== "string") { if (dl) dl.frame(e.data); return; }
+      const m = JSON.parse(e.data);
+      if (m.t === "auth" && m.ok) { dc.send(JSON.stringify({ t: "lane", session: myId })); this.ok = true; showLanes(); }
+    };
+    dc.onclose = () => this.close(true);
+    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") this.close(true); };
+    await pc.setLocalDescription(await pc.createOffer());
+    await P2P.gathered(pc);
+    const offer = { type: "offer", from: this.id, sdp: pc.localDescription.toJSON() };
+    for (let i = 0; i < 4 && !pc.remoteDescription && !this.closed; i++) {
+      try { await P2P.send(this.relay, pairing.host, key, offer); } catch {}
+      await new Promise(r => setTimeout(r, 6000));
+    }
+    if (!pc.remoteDescription) throw new Error("no answer");
+  }
+  close(lost) {
+    if (this.closed) return;
+    this.closed = true;
+    const wasOk = this.ok;
+    this.ok = false;
+    if (this.relay) this.relay.close();
+    if (this.pc) this.pc.close();
+    showLanes();
+    // data that was on its way over this lane is gone: ask again from the first missing byte
+    if (lost && wasOk && dl && !dl.paused) { diag(`lane ${this.n} lost, refetching from ${dl.got}`); dl.refetch(); }
+  }
+}
+
+function openLanes() {
+  closeLanes();
+  for (let i = 1; i <= LANES; i++) lanes.push(new Lane(i));
+}
+function closeLanes() { const l = lanes; lanes = []; l.forEach(x => x.close()); }
+function showLanes() {
+  const n = 1 + lanes.filter(l => l.ok).length;
+  const s = $("status");
+  if (myAuthed && !s.className) s.textContent = s.textContent.replace(/ · \d connections?$/, "") + ` · ${n} connection${n > 1 ? "s" : ""}`;
+}
+
 // ---------- requests over the data channel
 function request(obj) {
   const id = ++reqId;
@@ -421,7 +485,7 @@ function request(obj) {
 }
 
 function onData(data) {
-  if (typeof data !== "string") { if (dl) dl.chunk(data); return; }   // a file chunk
+  if (typeof data !== "string") { if (dl) dl.frame(data); return; }   // a file chunk
   const m = JSON.parse(data);
   if (m.t === "auth") {
     if (m.ok) {
@@ -430,6 +494,7 @@ function onData(data) {
       $("title").textContent = m.name || pairing.name;
       status("Connected · " + m.route);
       retryDelay = 2000; retryUntil = 0;
+      openLanes();
       list(cwd);
       if (dl && dl.paused) { status("Reconnected · " + m.route + " · continuing the download"); dl.resume(); }
       else showSavedJob();
@@ -510,7 +575,32 @@ class Download {
     this.start = performance.now(); this.startGot = 0;
   }
   send() {
-    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got }));
+    this.ahead = new Map();       // chunks that arrived early, by byte offset
+    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream, offset: this.got, framed: true }));
+  }
+  // A chunk with its byte offset in front (8 bytes). Chunks come over several lanes, so they can arrive
+  // out of order: keep early ones aside until the gap before them is filled.
+  frame(data) {
+    if (this.paused || this.done) return;
+    const off = new DataView(data, 0, 8).getFloat64(0);
+    const body = data.slice(8);
+    if (off < this.got) return;                                 // already have it (from before a refetch)
+    if (off > this.got) {
+      this.ahead.set(off, body);
+      clearTimeout(this.gapTimer);                              // a lost chunk would leave a gap forever
+      this.gapTimer = setTimeout(() => { if (this.ahead.size && !this.paused && !this.done) { diag("gap at " + this.got); this.refetch(); } }, 20000);
+      return;
+    }
+    this.chunk(body);
+    let next;
+    while ((next = this.ahead.get(this.got))) { this.ahead.delete(this.got); this.chunk(next); }
+    if (!this.ahead.size) clearTimeout(this.gapTimer);
+  }
+  refetch() {                     // ask again from the first byte we don't have, on the same download
+    if (!dc || dc.readyState !== "open") return;
+    this.id = ++reqId;
+    this.start = performance.now(); this.startGot = this.got;
+    this.send();
   }
   begin() {
     diag(`download start: ${this.name} (streaming: ${this.stream}, ${navigator.userAgent.slice(0, 120)})`);
@@ -521,9 +611,7 @@ class Download {
   pause() { this.paused = true; this.progress(); }
   resume() {                 // after a reconnect: ask again, from the first byte we don't have
     this.paused = false;
-    this.id = ++reqId;
-    this.start = performance.now(); this.startGot = this.got;
-    this.send();
+    this.refetch();
   }
   control(m) {
     if (m.t === "meta") {
@@ -596,6 +684,7 @@ class Download {
     else if (this.started) this.port.postMessage(buf, [buf]);
     else this.queue.push(buf);
     this.progress();
+    if (this.ended != null) this.maybeFinish();     // the "end" message can arrive before the last chunks
   }
   maybeFinish() {
     if (this.ended == null || this.done) return;
