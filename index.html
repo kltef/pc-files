@@ -52,7 +52,7 @@
 
 <div id="zipPanel">
   <b id="zipName"></b>
-  <label class="row" id="zipFramesRow"><input type="checkbox" id="zipFrames" checked> <span id="zipFramesNote"></span></label>
+  <div id="zipBoxes"></div>
   <p id="zipSize"></p>
   <div class="row"><button class="primary" id="zipGo">Download .zip</button><button id="zipNo">Cancel</button></div>
 </div>
@@ -741,35 +741,53 @@ function download(path, size) {
   dl.begin();
 }
 
+// Kinds of files that can be left out of a folder download (the PC sorts files into these).
+const SKIPS = [
+  { id: "frames",   label: "Render frame images",          note: "the finished videos still have them", on: true },
+  { id: "videos",   label: "Videos (.mp4, .webm)",          on: false },
+  { id: "audio",    label: "Audio files (.wav, .mp3)",      on: false },
+  { id: "programs", label: "Windows programs (ffmpeg, .exe, .dll)", note: "they don't run on a phone", on: true },
+];
+
 async function downloadFolder() {
   if (dl) { status("Wait for the current download to finish.", true); return; }
   let info;
   try { info = await request({ t: "folderinfo", path: cwd }); }
   catch (e) { status("Couldn't size the folder: " + e.message, true); return; }
-  const panel = $("zipPanel");
-  const withF = info.bytes, without = info.bytes - info.frames_bytes;
-  $("zipName").textContent = info.name;
-  $("zipFrames").checked = true;
-  $("zipFramesRow").style.display = info.frames_bytes ? "flex" : "none";
-  $("zipFramesNote").textContent = `Leave out render frame images (${P2P.fmtSize(info.frames_bytes)}). The finished videos are still included.`;
+  const groups = info.groups || [{ cats: [], bytes: info.bytes - info.frames_bytes, files: info.files_without_frames },
+                                  { cats: ["frames"], bytes: info.frames_bytes, files: info.files - info.files_without_frames }];
+  const sizeOf = id => groups.filter(g => g.cats.includes(id)).reduce((a, g) => a + g.bytes, 0);
+  const boxes = $("zipBoxes");
+  boxes.innerHTML = "<div style='font-size:14px;margin-top:8px'>Leave out:</div>";
+  for (const k of SKIPS) {
+    const b = sizeOf(k.id);
+    if (!b) continue;
+    const row = document.createElement("label");
+    row.className = "row";
+    row.innerHTML = `<input type="checkbox" data-skip="${k.id}"${k.on ? " checked" : ""}> <span></span>`;
+    row.querySelector("span").textContent = `${k.label}, ${P2P.fmtSize(b)}` + (k.note ? ` (${k.note})` : "");
+    boxes.append(row);
+  }
+  const chosen = () => [...boxes.querySelectorAll("input:checked")].map(x => x.dataset.skip);
   const sizeText = () => {
-    const skip = info.frames_bytes && $("zipFrames").checked;
-    const b = skip ? without : withF, n = skip ? info.files_without_frames : info.files;
-    let t = `${n.toLocaleString()} files, about ${P2P.fmtSize(b)}.`;
+    const skip = chosen();
+    const keep = groups.filter(g => !g.cats.some(c => skip.includes(c)));
+    const b = keep.reduce((a, g) => a + g.bytes, 0), n = keep.reduce((a, g) => a + g.files, 0);
+    let t = `Download: ${n.toLocaleString()} files, about ${P2P.fmtSize(b)}.`;
     if (!canStream() && b > BIG) t += " Too big for this browser: open the page in Chrome to download large folders.";
     $("zipSize").textContent = t;
     return b;
   };
-  $("zipFrames").onchange = sizeText;
+  boxes.onchange = sizeText;
+  $("zipName").textContent = info.name;
   sizeText();
-  panel.style.display = "block";
+  $("zipPanel").style.display = "block";
   $("zipGo").onclick = () => {
-    panel.style.display = "none";
-    const skip = !!info.frames_bytes && $("zipFrames").checked;
+    $("zipPanel").style.display = "none";
     if (!canStream() && sizeText() > BIG) return;
-    startFolderJob(cwd, skip);
+    startFolderJob(cwd, chosen());
   };
-  $("zipNo").onclick = () => { panel.style.display = "none"; };
+  $("zipNo").onclick = () => { $("zipPanel").style.display = "none"; };
 }
 
 // ---------- folder downloads in parts, with progress saved on the phone
@@ -779,16 +797,16 @@ const JOB = "pcfiles.job";
 const loadJob = () => { try { return JSON.parse(localStorage.getItem(JOB)); } catch { return null; } };
 const saveJob = j => j ? localStorage.setItem(JOB, JSON.stringify(j)) : localStorage.removeItem(JOB);
 
-async function startFolderJob(path, noframes, resume) {
+async function startFolderJob(path, skip, resume) {
   let plan;
-  try { plan = await request({ t: "zipplan", path, noframes }); }
+  try { plan = await request({ t: "zipplan", path, skip }); }
   catch (e) { status("Couldn't plan the download: " + e.message, true); return; }
   let job = resume;
   if (job && job.plan !== plan.plan) {
     if (!confirm("Files in this folder changed on the PC since the download started, so the parts already saved may not match. Start over?")) return;
     job = null;
   }
-  if (!job) job = { path, noframes, plan: plan.plan, name: plan.name || "files", n: plan.parts.length, done: [],
+  if (!job) job = { path, skip, plan: plan.plan, name: plan.name || "files", n: plan.parts.length, done: [],
                     bytes: plan.parts.map(x => x.bytes) };
   saveJob(job);
   $("jobPanel").style.display = "none";
@@ -808,7 +826,7 @@ function runJob(job) {
     status(job.n > 1 ? `All ${job.n} parts of ${job.name} saved to Downloads.` : `Saved ${job.name}.zip to Downloads.`);
     return;
   }
-  dl = new Download(partName(job, k), { t: "getzip", path: job.path, noframes: job.noframes, part: k, plan: job.plan },
+  dl = new Download(partName(job, k), { t: "getzip", path: job.path, skip: job.skip, part: k, plan: job.plan },
                     job.n > 1 ? `Part ${k + 1} of ${job.n}` : "");
   dl.onDone = ok => {
     if (!ok) { showSavedJob(); return; }
@@ -826,7 +844,8 @@ function showSavedJob() {
   $("jobText").textContent = `Unfinished download: ${job.name} (${job.path || "everything"}). ` +
     `${job.done.length} of ${job.n} parts saved, about ${P2P.fmtSize(left)} to go.`;
   $("jobPanel").style.display = "block";
-  $("jobGo").onclick = () => startFolderJob(job.path, job.noframes, job);
+  if (!job.skip) job.skip = job.noframes ? ["frames"] : [];       // saved by an older version of this page
+  $("jobGo").onclick = () => startFolderJob(job.path, job.skip, job);
   $("jobNo").onclick = () => { if (confirm("Forget this unfinished download? Parts already saved stay in Downloads.")) { saveJob(null); $("jobPanel").style.display = "none"; } };
 }
 
