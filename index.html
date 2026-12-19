@@ -620,7 +620,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v10, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v11, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
@@ -639,9 +639,12 @@ class Download {
       this.progress();
     } else if (m.t === "end") { this.ended = m.sent != null ? m.sent : this.size; this.maybeFinish(); }
     else if (m.t === "cancelled") this.stop("Download cancelled.");
-    else if (m.t === "error") this.stop(/folder changed/.test(m.msg)
-      ? "Files in that folder changed on the PC while downloading. Start the folder download again."
-      : "Download failed: " + m.msg, true);
+    else if (m.t === "error") {
+      if (/folder changed/.test(m.msg) && this.onChanged) { this.stop("", false); this.onChanged(); return; }
+      this.stop(/folder changed/.test(m.msg)
+        ? "Files in that folder changed on the PC while downloading. Start the folder download again."
+        : "Download failed: " + m.msg, true);
+    }
   }
   // The browser didn't start the streamed download (some in-app browsers don't): collect in memory instead.
   fallBack(why) {
@@ -819,12 +822,17 @@ async function startFolderJob(path, skip, resume) {
   try { plan = await request({ t: "zipplan", path, skip }); }
   catch (e) { status("Couldn't plan the download: " + e.message, true); return; }
   let job = resume;
+  const ids = plan.parts.map(x => x.id);
   if (job && job.plan !== plan.plan) {
-    if (!confirm("Files in this folder changed on the PC since the download started, so the parts already saved may not match. Start over?")) return;
-    job = null;
+    // Something changed on the PC. Each part has its own id, so only parts whose files changed are redone.
+    const old = job.ids || [];
+    const keep = job.done.filter(i => ids[i] && ids[i] === old[i]);
+    const redo = job.done.length - keep.length;
+    job.done = keep;
+    if (redo) status(`${redo} saved part${redo > 1 ? "s" : ""} changed on the PC and will be downloaded again.`);
   }
-  if (!job) job = { path, skip, plan: plan.plan, name: plan.name || "files", n: plan.parts.length, done: [],
-                    bytes: plan.parts.map(x => x.bytes) };
+  if (!job) job = { path, skip, name: plan.name || "files", done: [] };
+  job.plan = plan.plan; job.ids = ids; job.n = plan.parts.length; job.bytes = plan.parts.map(x => x.bytes);
   saveJob(job);
   $("jobPanel").style.display = "none";
   runJob(job);
@@ -843,8 +851,14 @@ function runJob(job) {
     status(job.n > 1 ? `All ${job.n} parts of ${job.name} saved to Downloads.` : `Saved ${job.name}.zip to Downloads.`);
     return;
   }
-  dl = new Download(partName(job, k), { t: "getzip", path: job.path, skip: job.skip, part: k, plan: job.plan },
+  dl = new Download(partName(job, k), { t: "getzip", path: job.path, skip: job.skip, part: k, plan: (job.ids && job.ids[k]) || job.plan },
                     job.n > 1 ? `Part ${k + 1} of ${job.n}` : "");
+  // files in this part changed on the PC mid-download: re-plan and get this part again from the start
+  dl.onChanged = () => {
+    dl = null;
+    status("Files changed on the PC; getting this part again from the start.");
+    setTimeout(() => startFolderJob(job.path, job.skip, job), 1500);
+  };
   dl.onDone = ok => {
     if (!ok) { showSavedJob(); return; }
     job.done.push(k);
