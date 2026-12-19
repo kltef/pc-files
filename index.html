@@ -29,6 +29,9 @@
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
   #pair { padding: 20px 14px; display: none; }
+  #zipPanel { display: none; padding: 14px; border-bottom: 1px solid var(--line); background: var(--line); }
+  #zipPanel label { align-items: flex-start; font-size: 14px; }
+  #zipPanel p { margin: 8px 0 0; font-size: 14px; }
   #pair input { width: 100%; font: inherit; padding: 10px; margin: 6px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
   .empty { padding: 20px 14px; color: var(--muted); }
 </style>
@@ -38,7 +41,15 @@
   <h1 id="title">PC Files</h1>
   <div id="status">Starting…</div>
   <div id="crumbs"></div>
+  <div class="row" id="folderRow" style="display:none"><button id="zipBtn">⬇ Download this folder</button></div>
 </header>
+
+<div id="zipPanel">
+  <b id="zipName"></b>
+  <label class="row" id="zipFramesRow"><input type="checkbox" id="zipFrames" checked> <span id="zipFramesNote"></span></label>
+  <p id="zipSize"></p>
+  <div class="row"><button class="primary" id="zipGo">Download .zip</button><button id="zipNo">Cancel</button></div>
+</div>
 
 <div id="pair">
   <p>Open the pairing link from the PC (scan its QR code), or paste it here:</p>
@@ -337,10 +348,11 @@ function cleanup() {
   relay = pc = dc = null;
   pending.forEach(p => p.reject(new Error("disconnected")));
   pending.clear();
-  if (dl) { dl = null; $("bar").style.display = "none"; }
+  if (dl) dl.stop("Disconnected during the download.", true);
 }
 
 function offerReconnect() {
+  $("folderRow").style.display = "none";
   $("crumbs").innerHTML = "";
   const b = document.createElement("button");
   b.textContent = "Reconnect";
@@ -365,13 +377,7 @@ function request(obj) {
 }
 
 function onData(data) {
-  if (typeof data !== "string") {            // a file chunk
-    if (!dl) return;
-    dl.parts.push(data);
-    dl.got += data.byteLength;
-    progress();
-    return;
-  }
+  if (typeof data !== "string") { if (dl) dl.chunk(data); return; }   // a file chunk
   const m = JSON.parse(data);
   if (m.t === "auth") {
     if (m.ok) {
@@ -385,12 +391,9 @@ function onData(data) {
     }
     return;
   }
-  if (m.t === "meta" && dl && dl.id === m.id) { dl.size = m.size; dl.name = m.name; dl.start = performance.now(); progress(); return; }
-  if (m.t === "end" && dl && dl.id === m.id) { finishDownload(); return; }
-  if (m.t === "cancelled" && dl && dl.id === m.id) { dl = null; $("bar").style.display = "none"; return; }
+  if (dl && dl.id === m.id && ["meta", "end", "cancelled", "error"].includes(m.t)) { dl.control(m); return; }
   const p = pending.get(m.id);
   if (m.t === "error") {
-    if (dl && dl.id === m.id) { dl = null; $("bar").style.display = "none"; }
     if (p) { pending.delete(m.id); p.reject(new Error(m.msg)); } else status("Error: " + m.msg, true);
     return;
   }
@@ -407,6 +410,8 @@ async function list(path) {
 }
 
 function render(r) {
+  $("folderRow").style.display = "flex";
+  $("zipBtn").textContent = "⬇ Download " + (r.path ? "this folder" : "everything");
   const crumbs = $("crumbs");
   crumbs.innerHTML = "";
   const parts = r.path ? r.path.split("/") : [];
@@ -438,43 +443,159 @@ function render(r) {
 }
 
 // ---------- downloading
+// Preferred: stream through the service worker (sw.js) straight into the browser's downloads, so size
+// doesn't matter. Fallback (no service worker): collect in memory, fine for files up to a few hundred MB.
 const BIG = 700 * 1024 * 1024;
+const ACK_EVERY = 2 * 1024 * 1024;
+let swReady = null;
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  swReady = navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready).catch(() => null);
+}
+const canStream = () => !!navigator.serviceWorker && !!navigator.serviceWorker.controller;
+
+class Download {
+  constructor(name, request) {
+    this.id = ++reqId; this.name = name; this.request = request;
+    this.size = 0; this.approx = 0; this.got = 0; this.written = 0; this.lastAck = 0;
+    this.stream = canStream(); this.parts = []; this.queue = []; this.started = false; this.ended = null;
+    this.start = performance.now();
+  }
+  begin() {
+    $("bar").style.display = "block";
+    this.progress();
+    dc.send(JSON.stringify({ ...this.request, id: this.id, flow: this.stream }));
+  }
+  control(m) {
+    if (m.t === "meta") {
+      this.size = m.size; this.approx = m.approx || m.size; this.name = m.name; this.start = performance.now();
+      if (this.stream) this.openStream();
+      this.progress();
+    } else if (m.t === "end") { this.ended = m.sent != null ? m.sent : this.size; this.maybeFinish(); }
+    else if (m.t === "cancelled") this.stop("Download cancelled.");
+    else if (m.t === "error") this.stop("Download failed: " + m.msg, true);
+  }
+  openStream() {
+    const ch = new MessageChannel();
+    this.port = ch.port1;
+    this.port.onmessage = e => {
+      const x = e.data;
+      if (x.t === "ready") {
+        const f = document.createElement("iframe");
+        f.hidden = true;
+        f.src = "dl/" + this.id + "/" + encodeURIComponent(this.name);
+        document.body.append(f);
+        this.frame = f;
+      } else if (x.t === "started") {
+        this.started = true;
+        for (const b of this.queue) this.port.postMessage(b, [b]);
+        this.queue = [];
+        this.maybeFinish();
+      } else if (x.t === "ack") {
+        this.written += x.n;
+        if (this.written - this.lastAck >= ACK_EVERY) { this.lastAck = this.written; dc.send(JSON.stringify({ t: "ack", id: this.id, got: this.written })); }
+        this.progress();
+        this.maybeFinish();
+      } else if (x.t === "cancel") {
+        dc.send(JSON.stringify({ t: "cancel", id: this.id }));
+        this.stop("Download cancelled.");
+      }
+    };
+    navigator.serviceWorker.controller.postMessage({ t: "dl", id: this.id, name: this.name, size: this.size || 0, port: ch.port2 }, [ch.port2]);
+  }
+  chunk(buf) {
+    this.got += buf.byteLength;
+    if (!this.stream) this.parts.push(buf);
+    else if (this.started) this.port.postMessage(buf, [buf]);
+    else this.queue.push(buf);
+    this.progress();
+  }
+  maybeFinish() {
+    if (this.ended == null) return;
+    if (this.got !== this.ended) { if (this.got > this.ended) this.stop("Download size mismatch.", true); return; }
+    if (this.stream) {
+      if (!this.started || this.written !== this.got) return;     // still flushing to storage
+      this.port.postMessage("end");
+      window.lastDownloadInfo = { name: this.name, bytes: this.got, streamed: true };
+    } else {
+      const blob = new Blob(this.parts);
+      window.lastDownload = blob;
+      window.lastDownloadInfo = { name: this.name, bytes: this.got, streamed: false };
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = this.name;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    this.stop(`Saved ${this.name} (${P2P.fmtSize(this.got)}) to Downloads.`);
+  }
+  stop(msg, bad) {
+    if (this.port && this.ended == null) this.port.postMessage("abort");
+    if (this.frame) setTimeout(() => this.frame.remove(), 60000);
+    if (dl === this) dl = null;
+    $("bar").style.display = "none";
+    status(msg, bad);
+  }
+  progress() {
+    const secs = (performance.now() - this.start) / 1000;
+    const rate = secs > 0.5 ? this.got / secs : 0;
+    const total = this.size || this.approx;
+    const left = rate && total > this.got ? (total - this.got) / rate : 0;
+    $("bart").textContent = `${this.name} · ${P2P.fmtSize(this.got)} of ${this.size ? "" : "about "}${P2P.fmtSize(total)}` +
+      (rate ? ` · ${P2P.fmtSize(rate)}/s` : "") + (left > 5 ? ` · ${fmtTime(left)} left` : "");
+    $("barp").value = total ? Math.min(1, this.got / total) : 0;
+  }
+}
+
+function fmtTime(s) {
+  if (s < 90) return Math.round(s) + " s";
+  if (s < 5400) return Math.round(s / 60) + " min";
+  return (s / 3600).toFixed(1) + " h";
+}
+
 function download(path, size) {
   if (dl) { status("Wait for the current download to finish.", true); return; }
-  if (size > BIG && !confirm(`This file is ${P2P.fmtSize(size)}. Phones can run out of memory on very large files. Download anyway?`)) return;
-  const id = ++reqId;
-  dl = { id, path, name: path.split("/").pop(), size, got: 0, parts: [], start: performance.now() };
-  $("bar").style.display = "block";
-  progress();
-  dc.send(JSON.stringify({ t: "get", id, path }));
+  if (!canStream() && size > BIG &&
+      !confirm(`This file is ${P2P.fmtSize(size)}. This browser has to hold it in memory, and phones can run out. Download anyway?`)) return;
+  dl = new Download(path.split("/").pop(), { t: "get", path });
+  dl.begin();
 }
 
-function progress() {
-  if (!dl) return;
-  const secs = (performance.now() - dl.start) / 1000;
-  const rate = secs > 0.5 ? dl.got / secs : 0;
-  $("bart").textContent = `${dl.name} · ${P2P.fmtSize(dl.got)} of ${P2P.fmtSize(dl.size)}` + (rate ? ` · ${P2P.fmtSize(rate)}/s` : "");
-  $("barp").value = dl.size ? dl.got / dl.size : 0;
-}
-
-function finishDownload() {
-  const d = dl;
-  dl = null;
-  $("bar").style.display = "none";
-  if (d.got !== d.size) { status(`Download incomplete (${P2P.fmtSize(d.got)} of ${P2P.fmtSize(d.size)}).`, true); return; }
-  const blob = new Blob(d.parts);
-  window.lastDownload = blob;
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url; a.download = d.name;
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
-  status(`Saved ${d.name} (${P2P.fmtSize(d.size)}).`);
+async function downloadFolder() {
+  if (dl) { status("Wait for the current download to finish.", true); return; }
+  let info;
+  try { info = await request({ t: "folderinfo", path: cwd }); }
+  catch (e) { status("Couldn't size the folder: " + e.message, true); return; }
+  const panel = $("zipPanel");
+  const withF = info.bytes, without = info.bytes - info.frames_bytes;
+  $("zipName").textContent = info.name;
+  $("zipFrames").checked = true;
+  $("zipFramesRow").style.display = info.frames_bytes ? "flex" : "none";
+  $("zipFramesNote").textContent = `Leave out render frame images (${P2P.fmtSize(info.frames_bytes)}). The finished videos are still included.`;
+  const sizeText = () => {
+    const skip = info.frames_bytes && $("zipFrames").checked;
+    const b = skip ? without : withF, n = skip ? info.files_without_frames : info.files;
+    let t = `${n.toLocaleString()} files, about ${P2P.fmtSize(b)}.`;
+    if (!canStream() && b > BIG) t += " Too big for this browser: open the page in Chrome to download large folders.";
+    $("zipSize").textContent = t;
+    return b;
+  };
+  $("zipFrames").onchange = sizeText;
+  sizeText();
+  panel.style.display = "block";
+  $("zipGo").onclick = () => {
+    panel.style.display = "none";
+    const skip = !!info.frames_bytes && $("zipFrames").checked;
+    if (!canStream() && sizeText() > BIG) return;
+    dl = new Download(info.name, { t: "getzip", path: cwd, noframes: skip });
+    dl.begin();
+  };
+  $("zipNo").onclick = () => { panel.style.display = "none"; };
 }
 
 $("cancel").onclick = () => { if (dl) dc.send(JSON.stringify({ t: "cancel", id: dl.id })); };
 
 // ---------- start
+$("zipBtn").onclick = downloadFolder;
 pairing = readPairing();
 if (pairing) { $("title").textContent = pairing.name; connect(); } else showPair();
 </script>
