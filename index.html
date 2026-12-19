@@ -420,7 +420,7 @@ let lanes = [];
 
 class Lane {
   constructor(n) {
-    this.n = n; this.id = myId + "-L" + n; this.ok = false; this.closed = false;
+    this.n = n; this.id = myId + "-L" + n; this.ok = false; this.closed = false; this.lastRx = Date.now();
     this.open().catch(e => { diag(`lane ${n}: ${e.message}`); this.close(); });
   }
   async open() {
@@ -436,7 +436,7 @@ class Lane {
       dc.send(JSON.stringify({ t: "auth", key: pairing.key }));
     };
     dc.onmessage = e => {
-      if (typeof e.data !== "string") { if (dl) dl.frame(e.data); return; }
+      if (typeof e.data !== "string") { this.lastRx = Date.now(); if (dl) dl.frame(e.data); return; }
       const m = JSON.parse(e.data);
       if (m.t === "auth" && m.ok) { dc.send(JSON.stringify({ t: "lane", session: myId })); this.ok = true; showLanes(); }
     };
@@ -464,6 +464,23 @@ class Lane {
   }
 }
 
+// Lanes that delivered nothing for a while are probably dead (the PC can't tell yet and keeps sending
+// into them). Tell the PC to stop using them, close them, and open fresh ones in their place.
+// "Silent" is measured against the busiest connection, because during a stall every lane goes quiet:
+// a lane is dead if it stopped delivering seconds before the others did.
+let mainRx = 0;
+function retireDeadLanes() {
+  const newest = Math.max(mainRx, ...lanes.map(l => l.ok ? l.lastRx : 0));
+  for (const l of lanes.slice()) {
+    if (!l.ok || newest - l.lastRx < 3000) continue;
+    diag(`lane ${l.n} went silent ${Math.round((newest - l.lastRx) / 1000)} s before the others, replacing it`);
+    try { dc.send(JSON.stringify({ t: "droplane", lane: l.id })); } catch {}
+    l.close(false);
+    lanes = lanes.filter(x => x !== l);
+    setTimeout(() => { if (myAuthed && lanes.length < LANES) lanes.push(new Lane(l.n)); }, 1000);
+  }
+}
+
 function openLanes() {
   closeLanes();
   for (let i = 1; i <= LANES; i++) lanes.push(new Lane(i));
@@ -485,7 +502,7 @@ function request(obj) {
 }
 
 function onData(data) {
-  if (typeof data !== "string") { if (dl) dl.frame(data); return; }   // a file chunk
+  if (typeof data !== "string") { mainRx = Date.now(); if (dl) dl.frame(data); return; }   // a file chunk
   const m = JSON.parse(data);
   if (m.t === "auth") {
     if (m.ok) {
@@ -588,7 +605,7 @@ class Download {
     if (off > this.got) {
       this.ahead.set(off, body);
       clearTimeout(this.gapTimer);                              // a lost chunk would leave a gap forever
-      this.gapTimer = setTimeout(() => { if (this.ahead.size && !this.paused && !this.done) { diag("gap at " + this.got); this.refetch(); } }, 20000);
+      this.gapTimer = setTimeout(() => { if (this.ahead.size && !this.paused && !this.done) { diag("gap at " + this.got); retireDeadLanes(); this.refetch(); } }, 5000);
       return;
     }
     this.chunk(body);
@@ -603,7 +620,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v9, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v10, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
