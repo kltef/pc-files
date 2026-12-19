@@ -255,7 +255,7 @@ const P2P = (() => {
 "use strict";
 const $ = id => document.getElementById(id);
 const STORE = "pcfiles.pairing";
-let pairing = null, relay = null, key = null, pc = null, dc = null, myId = null;
+let myAuthed = false, pairing = null, relay = null, key = null, pc = null, dc = null, myId = null;
 let reqId = 0, pending = new Map(), dl = null, cwd = "", timer = null;
 
 function status(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
@@ -319,16 +319,32 @@ async function startCall() {
     dc.send(JSON.stringify({ t: "auth", key: pairing.key }));
   };
   dc.onmessage = e => onData(e.data);
-  dc.onclose = () => { status("Disconnected.", true); offerReconnect(); };
+  dc.onclose = () => {
+    if (dl) dl.stop("Disconnected during the download. Tap Reconnect, then start it again.", true);
+    else status("Disconnected.", true);
+    offerReconnect();
+  };
   pc.onconnectionstatechange = () => {
     if (pc && pc.connectionState === "failed") {
-      status("Couldn't make a direct connection to the PC. Your network may block peer-to-peer links.", true);
+      if (dl) dl.stop("", true);
+      status(dc && dc.readyState === "open" || myAuthed
+        ? "Lost the connection to the PC. Tap Reconnect."
+        : "Couldn't make a direct connection to the PC. Your network may block peer-to-peer links.", true);
       offerReconnect();
     }
   };
   await pc.setLocalDescription(await pc.createOffer());
   await P2P.gathered(pc);
-  await P2P.send(relay, pairing.host, key, { type: "offer", from: myId, sdp: pc.localDescription.toJSON() });
+  // send the offer, and resend it a few times if no answer comes (a network blip can lose it)
+  const offer = { type: "offer", from: myId, sdp: pc.localDescription.toJSON() };
+  let tries = 0;
+  const sendOffer = async () => {
+    if (!pc || pc.remoteDescription || !relay) return;
+    tries++;
+    try { await P2P.send(relay, pairing.host, key, offer); } catch {}
+    if (tries < 5) setTimeout(sendOffer, 6000);
+  };
+  await sendOffer();
   status("Waiting for your PC to answer…");
   clearTimeout(timer);
   timer = setTimeout(() => {
@@ -346,6 +362,7 @@ function cleanup() {
   if (relay) relay.close();
   if (pc) pc.close();
   relay = pc = dc = null;
+  myAuthed = false;
   pending.forEach(p => p.reject(new Error("disconnected")));
   pending.clear();
   if (dl) dl.stop("Disconnected during the download.", true);
@@ -381,6 +398,7 @@ function onData(data) {
   const m = JSON.parse(data);
   if (m.t === "auth") {
     if (m.ok) {
+      myAuthed = true;
       clearTimeout(timer);
       $("title").textContent = m.name || pairing.name;
       status("Connected · " + m.route);
