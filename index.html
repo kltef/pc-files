@@ -63,8 +63,12 @@
   .empty { padding: 28px 14px; color: var(--muted); text-align: center; background: var(--card); border-radius: 16px; }
 
   /* sheets: pairing, choose-what-to-download, unfinished download */
-  #pair, #zipPanel, #jobPanel { display: none; background: var(--card); border-radius: 16px; box-shadow: var(--shadow); padding: 16px; margin-top: 12px; }
-  #zipPanel { position: fixed; z-index: 10; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(560px, calc(100% - 24px));
+  #haPanel input { width: 100%; font: inherit; padding: 11px 12px; margin: 6px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); box-sizing: border-box; }
+  #haPanel p { color: var(--muted); font-size: 13.5px; margin: 6px 0; }
+  #haMsg { font-weight: 600; }
+  #haRow { margin: 14px 0 24px; }
+  #pair, #zipPanel, #jobPanel, #haPanel { display: none; background: var(--card); border-radius: 16px; box-shadow: var(--shadow); padding: 16px; margin-top: 12px; }
+  #zipPanel, #haPanel { position: fixed; z-index: 10; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(560px, calc(100% - 24px));
               margin: 0; box-shadow: 0 0 0 100vmax rgba(0,0,0,.45), var(--shadow); max-height: 85vh; overflow: auto; }
   #zipName { font-size: 17px; display: block; }
   #zipBoxes > div { color: var(--muted); font-size: 13px; }
@@ -131,6 +135,17 @@
   </div>
 
   <ul id="list"></ul>
+
+  <div class="row" id="haRow" style="display:none"><button id="haBtn">🔑 Let the PC into Home Assistant</button></div>
+
+  <div id="haPanel">
+    <b style="font-size:17px">Let the PC into Home Assistant</b>
+    <p>Type the Home Assistant SSH login. The PC uses it once to add its own key, then forgets it. It is not saved or written to any log.</p>
+    <input id="haUser" value="root" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="SSH username">
+    <input id="haPass" type="password" autocomplete="off" placeholder="SSH password">
+    <p id="haMsg"></p>
+    <div class="row"><button class="primary" id="haGo">Let the PC in</button><button id="haNo">Close</button></div>
+  </div>
 </main>
 
 <div id="bar">
@@ -465,7 +480,7 @@ function cleanup() {
 }
 
 function offerReconnect() {
-  $("folderRow").style.display = "none";
+  $("folderRow").style.display = "none"; $("haRow").style.display = "none";
   $("crumbs").innerHTML = "";
   const b = document.createElement("button");
   b.textContent = "Reconnect";
@@ -620,7 +635,7 @@ function iconFor(it) {
 }
 
 function render(r) {
-  $("folderRow").style.display = "flex";
+  $("folderRow").style.display = "flex"; $("haRow").style.display = "flex";
   $("zipBtn").textContent = "⬇ Download " + (r.path ? "this folder" : "everything");
   const crumbs = $("crumbs");
   crumbs.innerHTML = "";
@@ -705,7 +720,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v13, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v14, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
@@ -975,6 +990,25 @@ $("cancel").onclick = () => {
 $("zipBtn").onclick = downloadFolder;
 pairing = readPairing();
 if (pairing) { $("title").textContent = pairing.name; connect(); } else showPair();
+
+// ---------- let the PC into Home Assistant: the password goes to the PC once, over the encrypted link
+$("haBtn").onclick = () => { $("haMsg").textContent = ""; $("haPanel").style.display = "block"; $("haPass").focus(); };
+$("haNo").onclick = () => { $("haPass").value = ""; $("haPanel").style.display = "none"; };
+$("haGo").onclick = async () => {
+  const user = $("haUser").value.trim(), password = $("haPass").value;
+  if (!user || !password) { $("haMsg").textContent = "Type the username and password."; return; }
+  $("haGo").disabled = true;
+  $("haMsg").textContent = "Working… the Home Assistant box is slow right now, this can take a minute or two.";
+  try {
+    const r = await request({ t: "sshkey", user, password });
+    $("haMsg").textContent = r.ok ? "✅ Done. The PC can now log in to Home Assistant with its key." : "❌ " + r.msg;
+    if (r.ok) $("haPass").value = "";
+  } catch (e) {
+    $("haMsg").textContent = "❌ " + (e.message || e);
+  } finally {
+    $("haGo").disabled = false;
+  }
+};
 </script>
 </body>
 </html>
