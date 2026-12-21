@@ -635,7 +635,8 @@ function iconFor(it) {
 }
 
 function render(r) {
-  $("folderRow").style.display = "flex"; $("haRow").style.display = "flex";
+  const drives = !r.path && r.entries.length && r.entries.every(e => /^[A-Z]:$/.test(e.name));   // whole-PC mode
+  $("folderRow").style.display = drives ? "none" : "flex"; $("haRow").style.display = "flex";
   $("zipBtn").textContent = "⬇ Download " + (r.path ? "this folder" : "everything");
   const crumbs = $("crumbs");
   crumbs.innerHTML = "";
@@ -720,7 +721,7 @@ class Download {
     this.send();
   }
   begin() {
-    diag(`download start: ${this.name} (page v14, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
+    diag(`download start: ${this.name} (page v15, streaming: ${this.stream}, lanes: ${lanes.filter(l => l.ok).length})`);
     $("bar").style.display = "block";
     this.progress();
     this.send();
